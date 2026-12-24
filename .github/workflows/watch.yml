@@ -1,0 +1,75 @@
+name: Azzle $5+ Job Watcher
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Scan only; never POST the webhook or update seen.json"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: azzle-job-watcher
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Fixture tests
+        run: node watch.mjs --test
+
+      - name: Restore seen.json from state branch
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --heads origin state >/dev/null 2>&1; then
+            git fetch --depth=1 origin state
+            git show FETCH_HEAD:seen.json > seen.json || echo '{"version":1,"initialized":false,"alerted":{}}' > seen.json
+            echo "Restored seen.json from state branch"
+          else
+            echo "No state branch yet; first run will baseline"
+          fi
+
+      - name: Run watcher
+        env:
+          AZZLE_WEBHOOK_URL: ${{ secrets.AZZLE_WEBHOOK_URL || vars.AZZLE_WEBHOOK_URL }}
+          AZZLE_WEBHOOK_SECRET: ${{ secrets.AZZLE_WEBHOOK_SECRET }}
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.dry_run || 'false' }}" = "true" ]; then
+            node watch.mjs --dry-run
+          else
+            node watch.mjs
+          fi
+
+      - name: Save seen.json to state branch
+        if: ${{ inputs.dry_run != true }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ ! -f seen.json ]; then echo "No seen.json produced"; exit 0; fi
+          WORK=$(mktemp -d)
+          cd "$WORK"
+          git init -q
+          git checkout -q --orphan state
+          cp "$GITHUB_WORKSPACE/seen.json" seen.json
+          git add seen.json
+          git -c user.name="azzle-job-watcher" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -q -m "Update seen.json"
+          git push -q --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" state:state
+          echo "Saved seen.json to state branch"
